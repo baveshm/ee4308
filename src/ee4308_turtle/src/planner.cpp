@@ -185,7 +185,9 @@ namespace ee4308::turtle
                     // Add heuristic for costmap values to prefer safer paths? 
                     // Standard A* just uses distance.
                     // If we want to penalize high cost cells: + cost * factor
-                    double new_g = node->g + dist * this->costmap_->getResolution(); // Use real world distance
+                    //double new_g = node->g + dist * this->costmap_->getResolution(); // Use real world distance
+                    // Added some margin to prevent paths being too close to obstacles
+                    double new_g = node->g + (dist + 0.5)* this->costmap_->getResolution(); // Use real world distance
 
                     if (new_g < neighbor->g)
                     {

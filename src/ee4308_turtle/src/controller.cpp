@@ -101,7 +101,11 @@ namespace ee4308::turtle
         }
 
         // Lookahead Heuristic: Vary lookahead distance based on speed
-        double lookahead_dist = desired_lookahead_dist_ + 0.5 * std::abs(velocity.linear.x); 
+        // double lookahead_dist = desired_lookahead_dist_ + 0.5 * std::abs(velocity.linear.x); 
+        double lookahead_gain = 1.5; 
+        double min_lookahead = 0.25; // prevent too small lookahead distance
+        // make the lookahead proportional to speed
+        double lookahead_dist = std::max(min_lookahead, std::abs(velocity.linear.x) * lookahead_gain);
 
         // find first lookahead point at least desired_lookahead_dist_ away
         geometry_msgs::msg::PoseStamped lookahead_pose = goal_pose;
@@ -133,9 +137,12 @@ namespace ee4308::turtle
         double linear_vel = desired_linear_vel_;
         
         // 1. Curvature Heuristic: Slow down on sharp turns
-        if (std::abs(curvature) > 0.4) 
-             linear_vel *= 0.5;
-
+        double curvature_threshold = 2.0;  
+        if (std::abs(curvature) > curvature_threshold) {
+            //linear_vel *= 0.5;
+            linear_vel *= curvature_threshold / std::abs(curvature); //Made velocity change proportional to curvature
+            linear_vel = std::max(linear_vel, 0.05); // Enforce minimum velocity
+        }
         // 2. Obstacle Heuristic: Slow down if obstacles are close
         if (!scan_ranges_.empty())
         {
