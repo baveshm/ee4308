@@ -23,15 +23,15 @@ namespace ee4308::turtle
         ee4308::initParam(this->node_, this->plugin_name_ + ".yaw_goal_thres", this->yaw_goal_thres_, 0.25);
 
         // initialize topics
-        // this->sub_scan_ = this->node_->create_subscription<sensor_msgs::msg::LaserScan>(
-        //     "scan", rclcpp::SensorDataQoS(),
-        //     std::bind(&Controller::callbackSubScan_, this, std::placeholders::_1));
+        this->sub_scan_ = this->node_->create_subscription<sensor_msgs::msg::LaserScan>(
+            "scan", rclcpp::SensorDataQoS(),
+            std::bind(&Controller::callbackSubScan_, this, std::placeholders::_1));
     }
 
-    // void Controller::callbackSubScan_(sensor_msgs::msg::LaserScan::SharedPtr msg)
-    // {
-    //     this->scan_ranges_ = msg->ranges;
-    // }
+    void Controller::callbackSubScan_(sensor_msgs::msg::LaserScan::SharedPtr msg)
+    {
+        this->scan_ranges_ = msg->ranges;
+    }
 
     geometry_msgs::msg::TwistStamped Controller::computeVelocityCommands(
         const geometry_msgs::msg::PoseStamped &rbt_pose_odom,
@@ -55,11 +55,111 @@ namespace ee4308::turtle
         // get goal pose (contains the "clicked" goal rotation and position)
         geometry_msgs::msg::PoseStamped goal_pose = global_plan_.poses.back();
 
-        // get lookahead?
-        geometry_msgs::msg::PoseStamped lookahead_pose = goal_pose;
+        const double rbt_x = rbt_pose.pose.position.x;
+        const double rbt_y = rbt_pose.pose.position.y;
 
-        double linear_vel = 0 * (lookahead_pose.pose.position.x - rbt_pose.pose.position.x);
-        double angular_vel = 0 * ee4308::getYawFromQuaternion(goal_pose.pose.orientation);
+        // stop when close enough to goal
+        const double goal_dist = std::hypot(
+            goal_pose.pose.position.x - rbt_x,
+            goal_pose.pose.position.y - rbt_y);
+
+        if (goal_dist < xy_goal_thres_)
+        {
+            // Rotate to goal orientation
+            double goal_yaw = ee4308::getYawFromQuaternion(goal_pose.pose.orientation);
+            double rbt_yaw = ee4308::getYawFromQuaternion(rbt_pose.pose.orientation);
+            double yaw_diff = goal_yaw - rbt_yaw;
+            
+            // Normalize angle to [-pi, pi]
+            while (yaw_diff > M_PI) yaw_diff -= 2 * M_PI;
+            while (yaw_diff < -M_PI) yaw_diff += 2 * M_PI;
+
+            if (std::abs(yaw_diff) > yaw_goal_thres_)
+            {
+                // Rotate in place
+                double angular_vel = (yaw_diff > 0) ? 0.3 : -0.3; 
+                return writeCmdVel(0.0, angular_vel);
+            }
+            return writeCmdVel(0, 0);
+        }
+
+        // find closest point on plan
+        std::size_t closest_idx = 0;
+        double min_dist = std::hypot(
+            global_plan_.poses[0].pose.position.x - rbt_x,
+            global_plan_.poses[0].pose.position.y - rbt_y);
+        for (std::size_t i = 1; i < global_plan_.poses.size(); ++i)
+        {
+            const double dist = std::hypot(
+                global_plan_.poses[i].pose.position.x - rbt_x,
+                global_plan_.poses[i].pose.position.y - rbt_y);
+            if (dist < min_dist)
+            {
+                min_dist = dist;
+                closest_idx = i;
+            }
+        }
+
+        // Lookahead Heuristic: Vary lookahead distance based on speed
+        // double lookahead_dist = desired_lookahead_dist_ + 0.5 * std::abs(velocity.linear.x); 
+        double lookahead_gain = 1.5; 
+        double min_lookahead = 0.25; // prevent too small lookahead distance
+        // make the lookahead proportional to speed
+        double lookahead_dist = std::max(min_lookahead, std::abs(velocity.linear.x) * lookahead_gain);
+
+        // find first lookahead point at least desired_lookahead_dist_ away
+        geometry_msgs::msg::PoseStamped lookahead_pose = goal_pose;
+        for (std::size_t i = closest_idx; i < global_plan_.poses.size(); ++i)
+        {
+            const double dist = std::hypot(
+                global_plan_.poses[i].pose.position.x - rbt_x,
+                global_plan_.poses[i].pose.position.y - rbt_y);
+            if (dist >= lookahead_dist)
+            {
+                lookahead_pose = global_plan_.poses[i];
+                break;
+            }
+        }
+
+        // transform lookahead point to robot frame
+        const double rbt_yaw = ee4308::getYawFromQuaternion(rbt_pose.pose.orientation);
+        const double dx = lookahead_pose.pose.position.x - rbt_x;
+        const double dy = lookahead_pose.pose.position.y - rbt_y;
+        const double x_rbt = dx * std::cos(rbt_yaw) + dy * std::sin(rbt_yaw);
+        const double y_rbt = -dx * std::sin(rbt_yaw) + dy * std::cos(rbt_yaw);
+
+        // pure pursuit curvature and command
+        const double L2 = x_rbt * x_rbt + y_rbt * y_rbt;
+        if (L2 <= ee4308::THRES)
+            return writeCmdVel(0, 0);
+
+        const double curvature = (2.0 * y_rbt) / L2;
+        double linear_vel = desired_linear_vel_;
+        
+        // 1. Curvature Heuristic: Slow down on sharp turns
+        double curvature_threshold = 2.0;  
+        if (std::abs(curvature) > curvature_threshold) {
+            //linear_vel *= 0.5;
+            linear_vel *= curvature_threshold / std::abs(curvature); //Made velocity change proportional to curvature
+            linear_vel = std::max(linear_vel, 0.05); // Enforce minimum velocity
+        }
+        // 2. Obstacle Heuristic: Slow down if obstacles are close
+        if (!scan_ranges_.empty())
+        {
+            double min_obs_dist = 100.0;
+            for (float r : scan_ranges_)
+            {
+                if (r < min_obs_dist && r > 0.05) 
+                    min_obs_dist = r;
+            }
+            if (min_obs_dist < 0.5) 
+                linear_vel *= (min_obs_dist / 0.5); 
+        }
+
+        double angular_vel = linear_vel * curvature;
+
+        linear_vel = std::clamp(linear_vel, 0.0, max_linear_vel_);
+        angular_vel = std::clamp(angular_vel, -max_angular_vel_, max_angular_vel_);
 
         return writeCmdVel(linear_vel, angular_vel);
     }
